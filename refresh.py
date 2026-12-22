@@ -29,7 +29,26 @@ for doi in sorted(dois):
     except HTTPError as exc:
         if exc.code != 404:
             raise
-        print("DOI unavailable in Crossref:", doi)
+        try:
+            meta = get("https://api.datacite.org/dois/" + quote(doi, safe=""))["data"]["attributes"]
+            authors = []
+            for c in meta.get("creators", []):
+                given, family = c.get("givenName") or "", c.get("familyName") or ""
+                if not given and not family:
+                    parts = c.get("name", "").split(",", 1)
+                    if len(parts) == 2:
+                        family, given = [p.strip() for p in parts]
+                    else:
+                        given, _, family = c.get("name", "").partition(" ")
+                ids = c.get("nameIdentifiers") or []
+                orcid = next((i.get("nameIdentifier", "") for i in ids if i.get("nameIdentifierScheme", "").upper() == "ORCID"), "")
+                aff = [{"name": i if isinstance(i, str) else i.get("name", "")} for i in c.get("affiliation", [])]
+                authors.append({"given": given, "family": family, "ORCID": orcid, "affiliation": aff})
+            works.append({"DOI": doi, "author": authors})
+        except HTTPError as fallback:
+            if fallback.code != 404:
+                raise
+            print("DOI unavailable in both registries:", doi)
     time.sleep(0.3)
 
 def own(a):
@@ -61,6 +80,6 @@ for w in works:
             entry["works"].add(w["DOI"])
 rows = [dict(v, works=len(v["works"])) for v in institutions.values()]
 rows.sort(key=lambda x: (-x["works"], x["name"]))
-data = {"institutions": rows, "countries": None, "coauthors": len(coauthors), "publications": matched, "updated": datetime.now(timezone.utc).isoformat(), "source": "ORCID + Crossref", "doi_count": len(dois)}
+data = {"institutions": rows, "countries": None, "coauthors": len(coauthors), "publications": matched, "updated": datetime.now(timezone.utc).isoformat(), "source": "ORCID + Crossref + DataCite", "doi_count": len(dois)}
 with open("data.json", "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)
