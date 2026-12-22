@@ -1,44 +1,66 @@
 import json
-import os
+import re
+import time
 from datetime import datetime, timezone
-from urllib.request import urlopen
-from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from urllib.parse import quote
+from urllib.error import HTTPError
 
 ORCID = "0009-0004-7216-030X"
 
-def get(path, **params):
-    if os.getenv("OPENALEX_API_KEY"):
-        params["api_key"] = os.environ["OPENALEX_API_KEY"]
-    with urlopen("https://api.openalex.org/" + path + "?" + urlencode(params), timeout=60) as response:
+def get(url):
+    request = Request(url, headers={"Accept": "application/json", "User-Agent": "ResearchCollaboration/1.0"})
+    with urlopen(request, timeout=60) as response:
         return json.load(response)
 
-author = get("authors/https://orcid.org/" + ORCID)
-aid = author["id"]
+def norm(value):
+    return re.sub(r"\W+", " ", value.casefold()).strip()
+
+record = get(f"https://pub.orcid.org/v3.0/{ORCID}/works")
+dois = set()
+for group in record.get("group", []):
+    for item in group.get("external-ids", {}).get("external-id", []):
+        if item.get("external-id-type", "").lower() == "doi" and item.get("external-id-relationship") == "self":
+            dois.add(item["external-id-value"].lower().removeprefix("https://doi.org/"))
 works = []
-cursor = "*"
-while cursor:
-    page = get("works", filter="author.id:" + aid.rsplit("/", 1)[-1], cursor=cursor, per_page=100, select="id,authorships")
-    works.extend(page["results"])
-    cursor = page["meta"].get("next_cursor")
-    if not page["results"]:
-        break
-own = {i["id"] for w in works for a in w["authorships"] if a["author"]["id"] == aid for i in a["institutions"]}
+for doi in sorted(dois):
+    try:
+        works.append(get("https://api.crossref.org/works/" + quote(doi, safe=""))["message"])
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        print("DOI unavailable in Crossref:", doi)
+    time.sleep(0.3)
+
+def own(a):
+    return a.get("ORCID", "").rstrip("/").endswith(ORCID) or (norm(a.get("given", "")) == "uzay" and norm(a.get("family", "")) in {"aydın", "aydin"})
+
+def affiliations(a):
+    return [i["name"].strip() for i in a.get("affiliation", []) if i.get("name")]
+
+own_names = {norm(i) for w in works for a in w.get("author", []) if own(a) for i in affiliations(a)}
 institutions = {}
 coauthors = set()
+matched = 0
 for w in works:
-    for a in w["authorships"]:
-        other = a["author"]["id"]
-        if other == aid:
+    authors = w.get("author", [])
+    if not any(own(a) for a in authors):
+        continue
+    matched += 1
+    for a in authors:
+        if own(a):
             continue
-        if other:
-            coauthors.add(other)
-        for i in a["institutions"]:
-            if not i["id"] or i["id"] in own:
+        identity = norm(a.get("given", "") + " " + a.get("family", ""))
+        if identity:
+            coauthors.add(identity)
+        for name in affiliations(a):
+            key = norm(name)
+            if key in own_names:
                 continue
-            entry = institutions.setdefault(i["id"], {"name": i["display_name"], "country": i.get("country_code"), "ror": i.get("ror"), "works": set()})
-            entry["works"].add(w["id"])
+            entry = institutions.setdefault(key, {"name": name, "country": None, "works": set()})
+            entry["works"].add(w["DOI"])
 rows = [dict(v, works=len(v["works"])) for v in institutions.values()]
 rows.sort(key=lambda x: (-x["works"], x["name"]))
-data = {"institutions": rows, "countries": len({r["country"] for r in rows if r["country"]}), "coauthors": len(coauthors), "publications": len(works), "updated": datetime.now(timezone.utc).isoformat()}
+data = {"institutions": rows, "countries": None, "coauthors": len(coauthors), "publications": matched, "updated": datetime.now(timezone.utc).isoformat(), "source": "ORCID + Crossref", "doi_count": len(dois)}
 with open("data.json", "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)
